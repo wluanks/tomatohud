@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+hud_position.json
+
+# hook antigo por LD_PRELOAD/Vulkan layer, substituído pelo uprobe
+# (hook/tomatohud-probe) -- fica de fora do repo público, mas continua no
+# disco local caso precise no futuro.
+hook/fpshook_gl.c
+hook/fpshook_vk.c
+hook/fpshook_shm.h
+hook/fpshook_vk_layer.json
+hook/libfpshook_gl.so
+hook/libfpshook_vk.so

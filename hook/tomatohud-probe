@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Hooka um processo JA RODANDO via uprobe (kernel, bpftrace) sem precisar
+matar/relançar nada e sem depender de LD_PRELOAD/variável de ambiente.
+Mira na função de apresentação de frame (X11 Present, driver Mesa, GLX,
+EGL ou Wayland) da biblioteca gráfica que o processo já tem carregada, e
+publica a contagem na mesma memória compartilhada que o tomatohud.py lê.
+
+Um símbolo EXISTIR na lib não significa que ele é realmente CHAMADO --
+engines modernas costumam pular a função pública e ir direto no driver
+por performance (ex.: osu!lazer/Mesa não passa por xcb_present_pixmap
+nem por glXSwapBuffers, vai direto em loader_dri3_swap_buffers_msc lá
+dentro do libgallium). Por isso cada candidato é testado de verdade por
+alguns segundos antes de virar o hook definitivo."""
+import mmap
+import os
+import re
+import select
+import struct
+import subprocess
+import sys
+import time
+
+HOOK_STRUCT_FMT = "=IIQdi"
+HOOK_STRUCT_SIZE = struct.calcsize(HOOK_STRUCT_FMT)
+HOOK_MAGIC = 0x46505348
+VERIFY_SEC = 2.5
+
+# ordem de prioridade: X11 Present cobre GLX e Vulkan indiscriminadamente.
+# libgallium é o driver Mesa por baixo do pano -- pega os casos em que o
+# app pula a função pública (GLX/Present) e chama o driver direto.
+CANDIDATES = [
+    (r"libxcb-present\.so", ["xcb_present_pixmap", "xcb_present_pixmap_synced"]),
+    (r"libgallium[-\w.]*\.so", ["loader_dri3_swap_buffers_msc", "driSwapBuffers", "kopperSwapBuffers"]),
+    (r"libGLX_\w+\.so",     ["glXSwapBuffers"]),
+    (r"libGL\.so",          ["glXSwapBuffers"]),
+    (r"libEGL\.so",         ["eglSwapBuffers"]),
+    (r"libwayland-client\.so", ["wl_surface_commit"]),
+]
+
+
+def _read_maps(pid):
+    try:
+        with open(f"/proc/{pid}/maps") as f:
+            return f.read()
+    except PermissionError:
+        # processos com dumpable=0 (ex.: o "Main" do Sober, protegido contra
+        # ptrace pelo próprio launcher dele) bloqueiam leitura até pro dono.
+        out = subprocess.run(
+            ["sudo", "cat", f"/proc/{pid}/maps"], capture_output=True, text=True, timeout=5,
+        )
+        return out.stdout if out.returncode == 0 else None
+    except OSError:
+        return None
+
+
+def proc_lib_paths(pid):
+    maps = _read_maps(pid)
+    if maps is None:
+        return None, set()
+    return maps, set(re.findall(r"(/\S+\.so(?:\.[\d.]+)*)", maps))
+
+
+def resolve_host_path(pid, lib_path):
+    host_path = f"/proc/{pid}/root{lib_path}"
+    ok = subprocess.run(
+        ["sudo", "test", "-e", host_path], capture_output=True, timeout=5,
+    ).returncode == 0
+    return host_path if ok else None
+
+
+def child_pids(pid):
+    try:
+        out = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True, timeout=3)
+        return [int(x) for x in out.stdout.split()]
+    except Exception:
+        return []
+
+
+def has_candidate_lib(lib_paths):
+    return any(re.search(pattern, lp) for pattern, _ in CANDIDATES for lp in lib_paths)
+
+
+def _cpu_percent(pid):
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "pcpu=", "-p", str(pid)], capture_output=True, text=True, timeout=3,
+        )
+        return float(out.stdout.strip() or 0)
+    except Exception:
+        return 0.0
+
+
+def find_render_pid(root_pid):
+    """Games/launchers modernos (Flatpak, Electron, engines em geral) fazem
+    fork antes de carregar a engine de verdade, e processos intermediários
+    às vezes têm libs gráficas mapeadas sem de fato desenhar nada (preload
+    preguiçoso). Varre a árvore inteira, junta todo candidato e escolhe
+    pela prioridade de CANDIDATES, usando %CPU como desempate dentro da
+    mesma prioridade."""
+    seen = set()
+    queue = [root_pid]
+    matches = []
+    while queue:
+        p = queue.pop(0)
+        if p in seen:
+            continue
+        seen.add(p)
+        maps, lib_paths = proc_lib_paths(p)
+        if maps is None:
+            continue
+        if has_candidate_lib(lib_paths):
+            matches.append((p, maps, lib_paths))
+        queue.extend(child_pids(p))
+
+    for pattern, _symbols in CANDIDATES:
+        tier = [m for m in matches if any(re.search(pattern, lp) for lp in m[2])]
+        if tier:
+            tier.sort(key=lambda m: _cpu_percent(m[0]), reverse=True)
+            return tier[0]
+    return None, None, None
+
+
+def symbol_exists(lib_host_path, symbol):
+    out = subprocess.run(
+        ["sudo", "bpftrace", "-l", f"uprobe:{lib_host_path}:{symbol}"],
+        capture_output=True, text=True, timeout=5,
+    )
+    return out.returncode == 0 and symbol in out.stdout
+
+
+def iter_probe_candidates(pid, maps, lib_paths, skip_paths=()):
+    api = 2 if "libvulkan" in maps else (1 if "libGL" in maps or "libEGL" in maps else 0)
+    deferred = []
+    for pattern, symbols in CANDIDATES:
+        for lib_path in lib_paths:
+            if not re.search(pattern, lib_path):
+                continue
+            host_path = resolve_host_path(pid, lib_path)
+            if not host_path:
+                continue
+            found = [s for s in symbols if symbol_exists(host_path, s)]
+            if not found:
+                continue
+            if host_path in skip_paths:
+                deferred.append((host_path, found, api))
+                continue
+            yield host_path, found, api
+    # candidatos que acabaram de secar só voltam se mais nada funcionar
+    yield from deferred
+
+
+def launch_bpftrace(lib_host_path, symbols, pid):
+    probes = "\n".join(
+        f'uprobe:{lib_host_path}:{sym} /pid == {pid}/ {{ @c++ }}' for sym in symbols
+    )
+    program = f"{probes}\ninterval:ms:250 {{ print(@c); clear(@c); }}"
+    return subprocess.Popen(
+        ["sudo", "bpftrace", "-e", program],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+    )
+
+
+def kill_bpftrace(bpf, pid):
+    subprocess.run(["sudo", "pkill", "-f", f"pid == {pid}/"], stderr=subprocess.DEVNULL)
+    try:
+        bpf.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def find_working_probe(pid, maps, lib_paths, skip_paths=()):
+    """Testa cada candidato de verdade (não só se o símbolo existe, se ele
+    é CHAMADO) por até VERIFY_SEC segundos, na ordem de prioridade."""
+    for host_path, symbols, api in iter_probe_candidates(pid, maps, lib_paths, skip_paths):
+        print(f"Testando {host_path} :: {', '.join(symbols)}...", file=sys.stderr)
+        bpf = launch_bpftrace(host_path, symbols, pid)
+        got_frames = False
+        deadline = time.monotonic() + VERIFY_SEC
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            ready, _, _ = select.select([bpf.stdout], [], [], max(0, remaining))
+            if not ready:
+                break
+            line = bpf.stdout.readline()
+            if not line:
+                break
+            m = re.match(r"@c:\s*(\d+)", line.strip())
+            if m and int(m.group(1)) > 0:
+                got_frames = True
+                break
+        if got_frames:
+            print(f"Confirmado: {', '.join(symbols)} produz frames de verdade.", file=sys.stderr)
+            return bpf, host_path, symbols, api
+        kill_bpftrace(bpf, pid)
+    return None
+
+
+def open_shm(pid):
+    path = f"/dev/shm/mc_overlay_fps_{pid}"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
+    os.ftruncate(fd, HOOK_STRUCT_SIZE)
+    mm = mmap.mmap(fd, HOOK_STRUCT_SIZE)
+    os.close(fd)
+    return path, mm
+
+
+def write_shm(mm, api, frame_count, pid):
+    struct.pack_into(HOOK_STRUCT_FMT, mm, 0, HOOK_MAGIC, api, frame_count, time.monotonic(), pid)
+
+
+RETRY_TIMEOUT_SEC = 30.0
+
+
+def find_probe_target(root_pid, skip_paths=()):
+    """Espera a engine de verdade subir (splash screens, apps recém
+    lançados) tentando por até RETRY_TIMEOUT_SEC antes de desistir."""
+    deadline = time.monotonic() + RETRY_TIMEOUT_SEC
+    while True:
+        maps, lib_paths = proc_lib_paths(root_pid)
+        if maps is None:
+            return None
+        pid, m, lp = root_pid, maps, lib_paths
+        if not has_candidate_lib(lp):
+            found_pid, found_maps, found_libs = find_render_pid(root_pid)
+            if found_pid is not None:
+                pid, m, lp = found_pid, found_maps, found_libs
+        result = find_working_probe(pid, m, lp, skip_paths)
+        if result is not None:
+            bpf, lib_host_path, symbols, api = result
+            return pid, bpf, lib_host_path, symbols, api
+        if time.monotonic() > deadline:
+            return None
+        time.sleep(1.0)
+
+
+STALL_TIMEOUT_SEC = 4.0
+
+
+def stop_bpftrace(bpf, pid):
+    kill_bpftrace(bpf, pid)
+
+
+def main():
+    if len(sys.argv) != 2 or not sys.argv[1].isdigit():
+        print("uso: tomatohud-probe <pid>", file=sys.stderr)
+        sys.exit(1)
+    root_pid = int(sys.argv[1])
+
+    shm_path = mm = None
+    frame_count = 0
+    skip_paths = set()
+
+    try:
+        while True:
+            result = find_probe_target(root_pid, skip_paths)
+            if result is None:
+                print(f"Nenhum ponto de apresentação de frame reconhecido a partir do PID {root_pid}.", file=sys.stderr)
+                sys.exit(1)
+            pid, bpf, lib_host_path, symbols, api = result
+            print(f"Hookando {lib_host_path} :: {', '.join(symbols)} (pid {pid})", file=sys.stderr)
+
+            if mm is None:
+                shm_path, mm = open_shm(pid)
+                write_shm(mm, api, frame_count, pid)
+
+            # apps que mudam de caminho de renderização em runtime (ex.:
+            # osu!lazer troca entre a função pública e o driver Mesa direto
+            # dependendo da tela) fazem o hook atual secar sem o processo
+            # ter morrido -- se ficar STALL_TIMEOUT_SEC sem nenhum frame,
+            # reverifica do zero em vez de continuar mostrando "--" pra sempre.
+            last_frame_time = time.monotonic()
+            stalled = False
+            try:
+                for line in bpf.stdout:
+                    if not os.path.exists(f"/proc/{pid}"):
+                        return
+                    m = re.match(r"@c:\s*(\d+)", line.strip())
+                    if not m:
+                        continue
+                    delta = int(m.group(1))
+                    now = time.monotonic()
+                    if delta > 0:
+                        frame_count += delta
+                        write_shm(mm, api, frame_count, pid)
+                        last_frame_time = now
+                    elif now - last_frame_time > STALL_TIMEOUT_SEC:
+                        stalled = True
+                        break
+            finally:
+                stop_bpftrace(bpf, pid)
+
+            if not stalled:
+                return
+            skip_paths = {lib_host_path}
+            print("Hook secou (app deve ter trocado de caminho de renderização), reverificando...", file=sys.stderr)
+    finally:
+        if mm is not None:
+            mm.close()
+        if shm_path is not None:
+            try:
+                os.unlink(shm_path)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()

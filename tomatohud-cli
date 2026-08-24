@@ -1,0 +1,78 @@
+#!/bin/bash
+# Uso: tomatohud [opção]
+#
+#   (sem opção)          abre o HUD
+#   --stop                fecha o HUD
+#   --list                lista janelas abertas pra escolher e grudar
+#   --pid <N>             gruda direto no PID N
+#   --attach [segundos]   espera um app novo abrir (padrão 3s) e gruda nele
+#   --run <comando...>    abre esse comando já com o hook
+#   --help                mostra essa ajuda
+
+DIR="$(dirname "$(readlink -f "$0")")"
+HOOK_DIR="$DIR/hook"
+
+usage() {
+    cat <<EOF
+Uso: tomatohud [opção]
+
+  (sem opção)          abre o HUD
+  --stop                fecha o HUD
+  --list                lista janelas abertas pra escolher e grudar
+  --pid <N>             gruda direto no PID N
+  --attach [segundos]   espera um app novo abrir (padrão 3s) e gruda nele
+  --run <comando...>    abre esse comando já com o hook
+  --help                mostra essa ajuda
+
+No HUD: segura F12 e aperta M pra LIGAR o modo mover (aperta de novo pra
+DESLIGAR e salvar). Com o modo ligado, segura o botão esquerdo do mouse
+em qualquer lugar da tela e arrasta pra mover o HUD; scroll aumenta/
+diminui o tamanho. F12 sozinho mostra/esconde, Shift+F12 reseta a média,
+Ctrl+F12 fecha o HUD.
+EOF
+}
+
+if [ $# -eq 0 ]; then
+    exec python3 "$DIR/tomatohud.py"
+fi
+
+case "$1" in
+    --stop)
+        pkill -f "python3 .*/tomatohud.py" && echo "TomatoHud fechado." || echo "TomatoHud não estava rodando."
+        ;;
+    --list)
+        exec "$HOOK_DIR/tomatohud-attach"
+        ;;
+    --pid)
+        if [ -z "$2" ] || ! [[ "$2" =~ ^[0-9]+$ ]]; then
+            echo "uso: tomatohud --pid <numero>" >&2
+            exit 1
+        fi
+        exec "$HOOK_DIR/tomatohud-attach" "$2"
+        ;;
+    --attach)
+        SECS="3"
+        if [ -n "$2" ] && [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+            SECS="$2"
+        fi
+        exec python3 "$HOOK_DIR/tomatohud-await" "$SECS"
+        ;;
+    --run)
+        shift
+        exec "$HOOK_DIR/tomatohud-run" "$@"
+        ;;
+    --help|-h)
+        usage
+        ;;
+    *)
+        # compat com o jeito antigo: "tomatohud pid", "tomatohud <numero>",
+        # "tomatohud <comando...>" continuam funcionando.
+        if [ "$1" = "pid" ] && [ $# -eq 1 ]; then
+            exec "$HOOK_DIR/tomatohud-attach"
+        fi
+        if [[ "$1" =~ ^[0-9]+$ ]] && [ $# -eq 1 ]; then
+            exec "$HOOK_DIR/tomatohud-attach" "$1"
+        fi
+        exec "$HOOK_DIR/tomatohud-run" "$@"
+        ;;
+esac

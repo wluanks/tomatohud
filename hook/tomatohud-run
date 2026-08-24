@@ -1,0 +1,39 @@
+#!/bin/bash
+# Abre o comando normalmente (sem LD_PRELOAD/layer -- não precisa mais)
+# e gruda o probe de uprobe nele assim que a engine gráfica subir.
+
+HOOK_DIR="$(dirname "$(readlink -f "$0")")"
+TOMATOHUD_DIR="$(dirname "$HOOK_DIR")"
+
+ensure_hud_running() {
+    pgrep -f "python3 .*/tomatohud\.py" > /dev/null 2>&1 || {
+        nohup python3 "$TOMATOHUD_DIR/tomatohud.py" > /dev/null 2>&1 &
+        disown
+    }
+}
+ensure_hud_running
+
+if [ "$1" = "flatpak" ] && [ "$2" = "run" ]; then
+    APPID="$3"
+    (
+        for _ in $(seq 1 60); do
+            HOST_PID="$(flatpak ps 2>/dev/null | awk -v a="$APPID" '$3==a {print $2; exit}')"
+            if [ -n "$HOST_PID" ]; then
+                nohup python3 "$HOOK_DIR/tomatohud-probe" "$HOST_PID" \
+                    > "/tmp/tomatohud-probe-$HOST_PID.log" 2>&1 &
+                disown
+                break
+            fi
+            sleep 0.5
+        done
+    ) &
+    disown
+    exec "$@"
+fi
+
+"$@" &
+LAUNCH_PID=$!
+nohup python3 "$HOOK_DIR/tomatohud-probe" "$LAUNCH_PID" \
+    > "/tmp/tomatohud-probe-$LAUNCH_PID.log" 2>&1 &
+disown
+wait "$LAUNCH_PID"

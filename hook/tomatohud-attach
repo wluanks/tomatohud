@@ -1,0 +1,49 @@
+#!/bin/bash
+# Gruda no processo indicado SEM matar/reabrir nada: sobe um uprobe
+# (kernel, via bpftrace) na função de apresentação de frame que o
+# processo já tem carregada. Funciona em qualquer jogo já rodando.
+
+set -e
+
+HOOK_DIR="$(dirname "$(readlink -f "$0")")"
+TOMATOHUD_DIR="$(dirname "$HOOK_DIR")"
+
+ensure_hud_running() {
+    pgrep -f "python3 .*/tomatohud\.py" > /dev/null 2>&1 || {
+        nohup python3 "$TOMATOHUD_DIR/tomatohud.py" > /dev/null 2>&1 &
+        disown
+    }
+}
+
+ensure_hud_running
+
+if [ -z "$1" ]; then
+    exec python3 "$HOOK_DIR/tomatohud_picker.py"
+fi
+
+PID="$1"
+
+# apps flatpak rodam em sandbox com namespace de PID próprio: o PID que a
+# janela expõe via X11 não bate com nada no host. "flatpak ps" dá o PID
+# real do host, que é o que precisamos pra achar as libs em /proc/<pid>/root.
+FLATPAK_LINE="$(flatpak ps 2>/dev/null | awk -v p="$PID" '$2 == p {print; exit}')"
+if [ -n "$FLATPAK_LINE" ]; then
+    HOST_PID="$(echo "$FLATPAK_LINE" | awk '{print $2}')"
+    APPID="$(echo "$FLATPAK_LINE" | awk '{print $3}')"
+    echo "App Flatpak detectado: $APPID (pid host $HOST_PID)"
+    PID="$HOST_PID"
+fi
+
+if [ ! -d "/proc/$PID" ]; then
+    echo "PID $PID não existe."
+    exit 1
+fi
+
+# se já tem um probe rodando pra esse PID, não duplica
+pkill -f "tomatohud-probe $PID\$" 2>/dev/null || true
+
+echo "Grudando no PID $PID (sem fechar o jogo)..."
+nohup python3 "$HOOK_DIR/tomatohud-probe" "$PID" > /tmp/tomatohud-probe-"$PID".log 2>&1 &
+disown
+sleep 0.5
+echo "Probe ativo. Log: /tmp/tomatohud-probe-$PID.log"
